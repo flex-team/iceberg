@@ -31,17 +31,22 @@ import org.apache.iceberg.connect.events.DataComplete;
 import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.PayloadType;
+import org.apache.iceberg.connect.events.PreCommit;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.connect.events.TopicPartitionOffset;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTaskContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 class Worker extends Channel {
 
+  private static final Logger LOG = LoggerFactory.getLogger(Worker.class);
   private final IcebergSinkConfig config;
   private final SinkTaskContext context;
   private final SinkWriter sinkWriter;
+  private UUID lastProcessedCommitId = null;
 
   Worker(
       IcebergSinkConfig config,
@@ -68,8 +73,26 @@ class Worker extends Channel {
   @Override
   protected boolean receive(Envelope envelope) {
     Event event = envelope.event();
-    if (event.payload().type() != PayloadType.START_COMMIT) {
+    PayloadType type = event.payload().type();
+
+    if (type != PayloadType.START_COMMIT && type != PayloadType.PRE_COMMIT) {
       return false;
+    }
+
+    // Extract commitId first to check for duplicates
+    UUID commitId;
+    if (type == PayloadType.START_COMMIT) {
+      commitId = ((StartCommit) event.payload()).commitId();
+
+      // Check if this START_COMMIT was already processed
+      // PRE_COMMIT should always be processed even if START_COMMIT was already handled
+      if (commitId.equals(lastProcessedCommitId)) {
+        LOG.info("Skipping duplicate START_COMMIT for commitId: {}. Already processed.", commitId);
+        return true;
+      }
+    } else {
+      commitId = ((PreCommit) event.payload()).commitId();
+      LOG.info("Processing PRE_COMMIT for commitId: {} to collect remaining files", commitId);
     }
 
     SinkWriterResult results = sinkWriter.completeWrite();
@@ -90,8 +113,6 @@ class Worker extends Channel {
                 })
             .collect(Collectors.toList());
 
-    UUID commitId = ((StartCommit) event.payload()).commitId();
-
     List<Event> events =
         results.writerResults().stream()
             .map(
@@ -110,6 +131,12 @@ class Worker extends Channel {
     events.add(readyEvent);
 
     send(events, results.sourceOffsets());
+
+    // Update lastProcessedCommitId only for START_COMMIT to prevent duplicate processing
+    // PRE_COMMIT should not update this as it needs to be processed even after START_COMMIT
+    if (type == PayloadType.START_COMMIT) {
+      lastProcessedCommitId = commitId;
+    }
 
     return true;
   }

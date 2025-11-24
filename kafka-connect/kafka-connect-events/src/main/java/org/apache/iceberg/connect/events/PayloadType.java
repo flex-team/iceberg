@@ -26,10 +26,12 @@ public enum PayloadType {
   DATA_WRITTEN(1),
   /** Maps to payload of type {@link DataComplete} */
   DATA_COMPLETE(2),
+  /** Maps to payload of type {@link PreCommit} */
+  PRE_COMMIT(3),
   /** Maps to payload of type {@link CommitToTable} */
-  COMMIT_TO_TABLE(3),
+  COMMIT_TO_TABLE(4),
   /** Maps to payload of type {@link CommitComplete} */
-  COMMIT_COMPLETE(4);
+  COMMIT_COMPLETE(5);
 
   private final int id;
 

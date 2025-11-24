@@ -19,6 +19,7 @@
 package org.apache.iceberg.connect.channel;
 
 import java.time.OffsetDateTime;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -36,10 +37,20 @@ import org.slf4j.LoggerFactory;
 class CommitState {
   private static final Logger LOG = LoggerFactory.getLogger(CommitState.class);
 
-  private final List<Envelope> commitBuffer = Lists.newArrayList();
-  private final List<DataComplete> readyBuffer = Lists.newArrayList();
+  private static final int MAX_COMMIT_RETRIES = 3;
+
+  private final Object lock = new Object();
+  // Use synchronizedList to make buffers thread-safe for concurrent access
+  private final List<Envelope> commitBuffer = Collections.synchronizedList(Lists.newArrayList());
+  private final List<DataComplete> readyBuffer = Collections.synchronizedList(Lists.newArrayList());
+  private final List<Envelope> preCommitBuffer = Collections.synchronizedList(Lists.newArrayList());
   private long startTime;
+  private long preCommitStartTime;
   private UUID currentCommitId;
+  private boolean preCommitSent = false;
+  private boolean preCommitComplete = false;
+  private boolean commitInProgress = false;
+  private int retryCount = 0;
   private final IcebergSinkConfig config;
 
   CommitState(IcebergSinkConfig config) {
@@ -89,8 +100,17 @@ class CommitState {
   }
 
   void endCurrentCommit() {
-    readyBuffer.clear();
-    currentCommitId = null;
+    synchronized (lock) {
+      readyBuffer.clear();
+      preCommitBuffer.clear();
+      commitBuffer.clear();
+      currentCommitId = null;
+      preCommitSent = false;
+      preCommitComplete = false;
+      commitInProgress = false;
+      preCommitStartTime = 0;
+      retryCount = 0;
+    }
   }
 
   void clearResponses() {
@@ -114,11 +134,15 @@ class CommitState {
       return false;
     }
 
-    int receivedPartitionCount =
-        readyBuffer.stream()
-            .filter(payload -> payload.commitId().equals(currentCommitId))
-            .mapToInt(payload -> payload.assignments().size())
-            .sum();
+    // Synchronize on readyBuffer during iteration to prevent ConcurrentModificationException
+    int receivedPartitionCount;
+    synchronized (readyBuffer) {
+      receivedPartitionCount =
+          readyBuffer.stream()
+              .filter(payload -> payload.commitId().equals(currentCommitId))
+              .mapToInt(payload -> payload.assignments().size())
+              .sum();
+    }
 
     if (receivedPartitionCount >= expectedPartitionCount) {
       LOG.info(
@@ -138,30 +162,169 @@ class CommitState {
   }
 
   Map<TableReference, List<Envelope>> tableCommitMap() {
-    return commitBuffer.stream()
+    // Use LinkedHashMap to preserve order and remove duplicates by partition+offset
+    Map<String, Envelope> uniqueEnvelopes = new java.util.LinkedHashMap<>();
+
+    // Add preCommitBuffer first, then commitBuffer
+    // If there are duplicates, keep the first one (from preCommitBuffer)
+    // Filter by currentCommitId to prevent mixing data from different commits
+    // Synchronize on buffers during iteration to prevent ConcurrentModificationException
+    synchronized (preCommitBuffer) {
+      synchronized (commitBuffer) {
+        java.util.stream.Stream.concat(preCommitBuffer.stream(), commitBuffer.stream())
+            .filter(
+                env -> {
+                  DataWritten dataWritten = (DataWritten) env.event().payload();
+                  return dataWritten.commitId().equals(currentCommitId);
+                })
+            .forEach(
+                env -> {
+                  String key = env.partition() + "-" + env.offset();
+                  uniqueEnvelopes.putIfAbsent(key, env);
+                });
+      }
+    }
+
+    return uniqueEnvelopes.values().stream()
         .collect(
             Collectors.groupingBy(
                 envelope -> ((DataWritten) envelope.event().payload()).tableReference()));
   }
 
   OffsetDateTime validThroughTs(boolean partialCommit) {
-    boolean hasValidThroughTs =
-        !partialCommit
-            && readyBuffer.stream()
-                .flatMap(event -> event.assignments().stream())
-                .allMatch(offset -> offset.timestamp() != null);
-
+    // Synchronize on readyBuffer during iteration to prevent ConcurrentModificationException
     OffsetDateTime result;
-    if (hasValidThroughTs) {
-      result =
-          readyBuffer.stream()
-              .flatMap(event -> event.assignments().stream())
-              .map(TopicPartitionOffset::timestamp)
-              .min(Comparator.naturalOrder())
-              .orElse(null);
-    } else {
-      result = null;
+    synchronized (readyBuffer) {
+      boolean hasValidThroughTs =
+          !partialCommit
+              && readyBuffer.stream()
+                  .flatMap(event -> event.assignments().stream())
+                  .allMatch(offset -> offset.timestamp() != null);
+
+      if (hasValidThroughTs) {
+        result =
+            readyBuffer.stream()
+                .flatMap(event -> event.assignments().stream())
+                .map(TopicPartitionOffset::timestamp)
+                .min(Comparator.naturalOrder())
+                .orElse(null);
+      } else {
+        result = null;
+      }
     }
     return result;
+  }
+
+  void markPreCommitSent() {
+    synchronized (lock) {
+      this.preCommitSent = true;
+      this.preCommitStartTime = System.currentTimeMillis();
+    }
+  }
+
+  boolean isPreCommitSent() {
+    synchronized (lock) {
+      return preCommitSent;
+    }
+  }
+
+  void markPreCommitComplete() {
+    synchronized (lock) {
+      this.preCommitComplete = true;
+    }
+  }
+
+  boolean isPreCommitComplete() {
+    synchronized (lock) {
+      return preCommitComplete;
+    }
+  }
+
+  boolean prepareForCommit() {
+    synchronized (lock) {
+      if (!isCommitInProgress() || commitInProgress) {
+        return false;
+      }
+      commitInProgress = true;
+      return true;
+    }
+  }
+
+  void incrementRetryCount() {
+    synchronized (lock) {
+      retryCount++;
+    }
+  }
+
+  int getRetryCount() {
+    synchronized (lock) {
+      return retryCount;
+    }
+  }
+
+  boolean shouldRetry() {
+    synchronized (lock) {
+      return retryCount < MAX_COMMIT_RETRIES;
+    }
+  }
+
+  void resetCommitInProgress() {
+    synchronized (lock) {
+      commitInProgress = false;
+    }
+  }
+
+  boolean isPreCommitTimedOut() {
+    if (!isCommitInProgress() || !preCommitSent) {
+      return false;
+    }
+
+    if (System.currentTimeMillis() - preCommitStartTime > config.preCommitTimeoutMs()) {
+      LOG.warn("PreCommit timeout reached. Commit ID: {}", currentCommitId);
+      return true;
+    }
+    return false;
+  }
+
+  boolean isPreCommitReady(int expectedPartitionCount) {
+    if (!isCommitInProgress() || !preCommitSent) {
+      return false;
+    }
+
+    // Synchronize on readyBuffer during iteration to prevent ConcurrentModificationException
+    int receivedPartitionCount;
+    synchronized (readyBuffer) {
+      receivedPartitionCount =
+          readyBuffer.stream()
+              .filter(payload -> payload.commitId().equals(currentCommitId))
+              .mapToInt(payload -> payload.assignments().size())
+              .sum();
+    }
+
+    if (receivedPartitionCount >= expectedPartitionCount) {
+      LOG.info(
+          "PreCommit {} ready, received responses for all {} partitions",
+          currentCommitId,
+          receivedPartitionCount);
+      return true;
+    }
+
+    LOG.debug(
+        "PreCommit {} not ready, received responses for {} of {} partitions",
+        currentCommitId,
+        receivedPartitionCount,
+        expectedPartitionCount);
+
+    return false;
+  }
+
+  void addPreCommitResponse(Envelope envelope) {
+    preCommitBuffer.add(envelope);
+    if (!isCommitInProgress()) {
+      DataWritten dataWritten = (DataWritten) envelope.event().payload();
+      LOG.warn(
+          "Received preCommit response when no commit in progress, this can happen during recovery. Commit ID: {}",
+          dataWritten.commitId());
+    }
   }
 }

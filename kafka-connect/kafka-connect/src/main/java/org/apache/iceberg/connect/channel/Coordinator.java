@@ -46,6 +46,7 @@ import org.apache.iceberg.connect.events.CommitComplete;
 import org.apache.iceberg.connect.events.CommitToTable;
 import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
+import org.apache.iceberg.connect.events.PreCommit;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -107,8 +108,43 @@ class Coordinator extends Channel {
 
     consumeAvailable(POLL_DURATION);
 
-    if (commitState.isCommitTimedOut()) {
+    // Handle timeout with PreCommit flow - only send once
+    if (commitState.isCommitTimedOut()
+        && !commitState.isPreCommitSent()
+        && !commitState.isPreCommitComplete()) {
+      sendPreCommit();
+    }
+
+    // Handle PreCommit timeout - force partial commit
+    if (commitState.isPreCommitTimedOut() && !commitState.isPreCommitComplete()) {
+      LOG.warn(
+          "PreCommit timeout, forcing partial commit. Commit ID: {}",
+          commitState.currentCommitId());
+      // Mark PreCommit as complete to prevent further responses from being buffered incorrectly
+      commitState.markPreCommitComplete();
       commit(true);
+    }
+
+    // Commit after PreCommit is complete - only once
+    if (commitState.isPreCommitComplete() && commitState.prepareForCommit()) {
+      commit(true);
+    }
+  }
+
+  private void sendPreCommit() {
+    try {
+      Event event =
+          new Event(config.connectGroupId(), new PreCommit(commitState.currentCommitId()));
+      send(event);
+      // Only mark as sent after successful send
+      commitState.markPreCommitSent();
+      LOG.info("PreCommit {} initiated due to timeout", commitState.currentCommitId());
+    } catch (Exception e) {
+      LOG.error(
+          "Failed to send PreCommit for commit {}, will retry next cycle",
+          commitState.currentCommitId(),
+          e);
+      // preCommitSent remains false, allowing retry in next process() call
     }
   }
 
@@ -116,12 +152,31 @@ class Coordinator extends Channel {
   protected boolean receive(Envelope envelope) {
     switch (envelope.event().payload().type()) {
       case DATA_WRITTEN:
-        commitState.addResponse(envelope);
+        // Route to correct buffer based on PreCommit state
+        if (commitState.isPreCommitSent() && !commitState.isPreCommitComplete()) {
+          // PreCommit has been sent but not yet complete - data goes to preCommitBuffer
+          commitState.addPreCommitResponse(envelope);
+        } else {
+          // Normal flow or after PreCommit complete - data goes to commitBuffer for next cycle
+          commitState.addResponse(envelope);
+        }
         return true;
       case DATA_COMPLETE:
         commitState.addReady(envelope);
-        if (commitState.isCommitReady(totalPartitionCount)) {
-          commit(false);
+
+        // Check if PreCommit is ready (all workers responded to PreCommit)
+        if (commitState.isPreCommitReady(totalPartitionCount)) {
+          commitState.markPreCommitComplete();
+          LOG.info("PreCommit {} complete, ready to commit", commitState.currentCommitId());
+        }
+
+        // Check if normal commit is ready (all workers responded to START_COMMIT)
+        // Only commit if PreCommit was not sent
+        if (!commitState.isPreCommitSent() && commitState.isCommitReady(totalPartitionCount)) {
+          // Prepare for commit to prevent concurrent commit attempts
+          if (commitState.prepareForCommit()) {
+            commit(false);
+          }
         }
         return true;
     }
@@ -131,10 +186,29 @@ class Coordinator extends Channel {
   private void commit(boolean partialCommit) {
     try {
       doCommit(partialCommit);
-    } catch (Exception e) {
-      LOG.warn("Commit failed, will try again next cycle", e);
-    } finally {
+      // Success - end commit and clear state
       commitState.endCurrentCommit();
+    } catch (Exception e) {
+      // Commit failed - decide whether to retry or abandon
+      commitState.incrementRetryCount();
+      if (commitState.shouldRetry()) {
+        LOG.error(
+            "Commit {} failed (attempt {}), will retry with same data. Error: {}",
+            commitState.currentCommitId(),
+            commitState.getRetryCount(),
+            e.getMessage(),
+            e);
+        // Reset commitInProgress to allow retry in next cycle
+        commitState.resetCommitInProgress();
+      } else {
+        LOG.error(
+            "Commit {} failed after {} attempts, abandoning commit. Data may be lost!",
+            commitState.currentCommitId(),
+            commitState.getRetryCount(),
+            e);
+        // Max retries exceeded - abandon and clear state
+        commitState.endCurrentCommit();
+      }
     }
   }
 
